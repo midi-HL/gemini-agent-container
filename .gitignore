@@ -1,0 +1,5 @@
+workspace/
+dist/
+gemini-agent
+gemini-agent-*
+*.pid
