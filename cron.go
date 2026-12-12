@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,32 +26,71 @@ type cronJob struct {
 	EveryMinutes int    `json:"every_minutes,omitempty"`
 	LastRun      string `json:"last_run,omitempty"`
 	LastResult   string `json:"last_result,omitempty"`
+	LastStatus   string `json:"last_status,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
+	generation   uint64 // process-local identity; never reused after update/remove
 }
 
 type Cron struct {
-	s       *Server
-	mu      sync.Mutex
-	jobs    []cronJob
-	running map[string]bool
+	s          *Server
+	mu         sync.Mutex
+	jobs       []cronJob
+	running    map[string]bool
+	stopping   bool
+	active     sync.WaitGroup
+	generation uint64
+	lastMinute int64
+	hasMinute  bool
 }
 
-func NewCron(s *Server) *Cron {
+func NewCron(s *Server) (*Cron, error) {
 	c := &Cron{s: s, running: map[string]bool{}}
-	c.load()
-	return c
+	if err := c.load(); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 func (c *Cron) path() string { return filepath.Join(c.s.wsDir, "cron", "jobs.json") }
 
-func (c *Cron) load() {
-	if b, err := os.ReadFile(c.path()); err == nil {
-		_ = json.Unmarshal(b, &c.jobs)
+func (c *Cron) load() error {
+	b, err := os.ReadFile(c.path())
+	if os.IsNotExist(err) {
+		return nil
 	}
+	if err != nil {
+		return fmt.Errorf("read cron jobs %s: %w", c.path(), err)
+	}
+	var jobs []cronJob
+	if err := json.Unmarshal(b, &jobs); err != nil {
+		return fmt.Errorf("decode cron jobs %s: %w", c.path(), err)
+	}
+	seen := make(map[string]bool, len(jobs))
+	for i, job := range jobs {
+		if err := validateCronJob(job); err != nil {
+			return fmt.Errorf("cron jobs %s: job %d: %w", c.path(), i+1, err)
+		}
+		if seen[job.Name] {
+			return fmt.Errorf("cron jobs %s: duplicate name %q", c.path(), job.Name)
+		}
+		seen[job.Name] = true
+		jobs[i].generation = uint64(i) + 1
+	}
+	c.jobs = jobs
+	c.generation = uint64(len(jobs))
+	return nil
 }
 
-func (c *Cron) save() {
-	b, _ := json.MarshalIndent(c.jobs, "", "  ")
-	_ = os.WriteFile(c.path(), b, 0o644)
+// The caller holds mu. Publish the candidate in memory only after this succeeds.
+func (c *Cron) saveLocked(jobs []cronJob) error {
+	b, err := json.MarshalIndent(jobs, "", "  ")
+	if err == nil {
+		err = atomicWriteFile(c.path(), b, 0o600, nil)
+	}
+	if err != nil {
+		return fmt.Errorf("save cron jobs %s: %w", c.path(), err)
+	}
+	return nil
 }
 
 func (c *Cron) List() (string, error) {
@@ -72,213 +113,332 @@ func (c *Cron) List() (string, error) {
 
 var cronNameOK = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-func (c *Cron) Add(name, command, schedule string, everyMinutes int) (string, error) {
-	if !cronNameOK.MatchString(name) {
-		return "", fmt.Errorf("job name must be [A-Za-z0-9_-]{1,64}")
+const maxEveryMinutes = int64(1<<63-1) / int64(time.Minute)
+
+func validateCronJob(job cronJob) error {
+	if !cronNameOK.MatchString(job.Name) {
+		return fmt.Errorf("job name must be [A-Za-z0-9_-]{1,64}")
 	}
-	if strings.TrimSpace(command) == "" {
-		return "", fmt.Errorf("command required")
+	if strings.TrimSpace(job.Command) == "" {
+		return fmt.Errorf("command required")
 	}
-	if schedule == "" && everyMinutes <= 0 {
-		return "", fmt.Errorf("schedule (cron expr) or every_minutes required")
+	if job.EveryMinutes < 0 || int64(job.EveryMinutes) > maxEveryMinutes {
+		return fmt.Errorf("every_minutes must be between 1 and %d (or 0 with a cron schedule)", maxEveryMinutes)
 	}
-	if schedule != "" {
-		if _, err := parseCron(schedule); err != nil {
-			return "", err
+	if job.Schedule == "" && job.EveryMinutes == 0 {
+		return fmt.Errorf("schedule (cron expr) or every_minutes required")
+	}
+	if job.Schedule != "" {
+		if _, err := parseCron(job.Schedule); err != nil {
+			return err
 		}
+	}
+	if job.LastRun != "" {
+		if _, err := time.Parse(time.RFC3339, job.LastRun); err != nil {
+			return fmt.Errorf("invalid last_run: %w", err)
+		}
+	}
+	return nil
+}
+
+func (c *Cron) Add(name, command, schedule string, everyMinutes int) (string, error) {
+	job := cronJob{Name: name, Command: command, Schedule: schedule, EveryMinutes: everyMinutes}
+	if err := validateCronJob(job); err != nil {
+		return "", err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for i, j := range c.jobs {
+	if c.stopping {
+		return "", fmt.Errorf("scheduler stopped")
+	}
+	if c.generation == ^uint64(0) {
+		return "", fmt.Errorf("job generation exhausted")
+	}
+	job.generation = c.generation + 1
+	jobs := append([]cronJob(nil), c.jobs...)
+	updated := false
+	for i, j := range jobs {
 		if j.Name == name {
-			c.jobs[i] = cronJob{Name: name, Command: command, Schedule: schedule, EveryMinutes: everyMinutes}
-			c.save()
-			return "updated job " + name, nil
+			jobs[i] = job
+			updated = true
+			break
 		}
 	}
-	c.jobs = append(c.jobs, cronJob{Name: name, Command: command, Schedule: schedule, EveryMinutes: everyMinutes})
-	c.save()
+	if !updated {
+		jobs = append(jobs, job)
+	}
+	if err := c.saveLocked(jobs); err != nil {
+		return "", err
+	}
+	c.jobs = jobs
+	c.generation = job.generation
+	if updated {
+		return "updated job " + name, nil
+	}
 	return "added job " + name + " (runs locally, logs to workspace/cron/, cannot wake you)", nil
 }
 
 func (c *Cron) Remove(name string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := c.jobs[:0]
+	out := make([]cronJob, 0, len(c.jobs))
 	for _, j := range c.jobs {
 		if j.Name != name {
 			out = append(out, j)
 		}
 	}
+	if err := c.saveLocked(out); err != nil {
+		return "", err
+	}
 	c.jobs = out
-	c.save()
 	return "removed " + name, nil
 }
 
-func (c *Cron) RunNow(name string) (string, error) {
+func (c *Cron) RunNow(ctx context.Context, name string) (string, error) {
 	c.mu.Lock()
-	var job *cronJob
+	var job cronJob
+	found := false
 	for i := range c.jobs {
 		if c.jobs[i].Name == name {
-			job = &c.jobs[i]
+			job, found = c.jobs[i], true
+			break
 		}
 	}
 	c.mu.Unlock()
-	if job == nil {
+	if !found {
 		return "", fmt.Errorf("job not found: %s", name)
 	}
-	return c.execute(*job), nil
+	return c.execute(ctx, job)
 }
 
-func (c *Cron) execute(job cronJob) string {
+func (c *Cron) claim(ctx context.Context, job cronJob) error {
 	c.mu.Lock()
-	if c.running[job.Name] {
-		c.mu.Unlock()
-		return "[already running]"
+	defer c.mu.Unlock()
+	if c.stopping {
+		return fmt.Errorf("scheduler stopped")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current := false
+	for _, j := range c.jobs {
+		if j.Name == job.Name && j.generation == job.generation {
+			current = true
+			break
+		}
+	}
+	if !current {
+		return fmt.Errorf("job deleted or updated: %s", job.Name)
+	}
+	if c.running[job.Name] {
+		return fmt.Errorf("job already running: %s", job.Name)
+	}
+	// Generation validation, reservation and WaitGroup.Add are one critical section.
 	c.running[job.Name] = true
-	c.mu.Unlock()
+	c.active.Add(1)
+	return nil
+}
+
+func (c *Cron) execute(ctx context.Context, job cronJob) (string, error) {
+	if err := c.claim(ctx, job); err != nil {
+		return "", err
+	}
 	defer func() {
 		c.mu.Lock()
 		delete(c.running, job.Name)
 		c.mu.Unlock()
+		c.active.Done()
 	}()
-	out, _ := c.s.shell(job.Command, 0, c.s.wsDir)
+	out, shellErr := c.s.shell(ctx, job.Command, 0, c.s.wsDir)
+	status, lastError := "success", ""
+	if shellErr != nil {
+		status, lastError = "failed", shellErr.Error()
+		out += "\nerror: " + lastError
+	}
 	stamp := time.Now().Format(time.RFC3339)
 	logPath := filepath.Join(c.s.wsDir, "cron", job.Name+".log")
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err == nil {
-		fmt.Fprintf(f, "\n=== %s %s ===\n%s\n", stamp, job.Command, out)
-		f.Close()
+	f, logErr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if logErr == nil {
+		_, logErr = fmt.Fprintf(f, "\n=== %s %s %s ===\n%s\n", stamp, status, job.Command, out)
+		logErr = errors.Join(logErr, f.Close())
+	}
+	if logErr != nil {
+		logErr = fmt.Errorf("write cron log %s: %w", logPath, logErr)
 	}
 	c.mu.Lock()
+	var saveErr error
 	for i := range c.jobs {
-		if c.jobs[i].Name == job.Name {
-			c.jobs[i].LastRun = stamp
+		if c.jobs[i].Name == job.Name && c.jobs[i].generation == job.generation {
+			jobs := append([]cronJob(nil), c.jobs...)
+			jobs[i].LastRun = stamp
+			jobs[i].LastStatus = status
+			jobs[i].LastError = lastError
 			res := strings.TrimSpace(out)
+			if shellErr != nil {
+				res = "error: " + lastError + " | " + res
+			}
 			if len(res) > 200 {
 				res = res[:200]
 			}
-			c.jobs[i].LastResult = res
+			jobs[i].LastResult = res
+			saveErr = c.saveLocked(jobs)
+			if saveErr == nil {
+				c.jobs = jobs
+			}
+			break
 		}
 	}
-	c.save()
 	c.mu.Unlock()
-	c.s.audit("cron run %s", job.Name)
-	return out
+	err := errors.Join(shellErr, logErr, saveErr)
+	c.s.audit("cron run %s status=%s error=%v", job.Name, status, err)
+	return out, err
 }
 
-func (c *Cron) Run() {
+func (c *Cron) Stop() {
+	c.mu.Lock()
+	c.stopping = true
+	c.mu.Unlock()
+	c.active.Wait()
+}
+
+func (c *Cron) Run(ctx context.Context) {
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
-	lastMinute := -1
-	for now := range ticker.C {
-		c.mu.Lock()
-		jobs := make([]cronJob, len(c.jobs))
-		copy(jobs, c.jobs)
-		c.mu.Unlock()
-		for _, job := range jobs {
-			due := false
-			if job.EveryMinutes > 0 {
-				if job.LastRun == "" {
-					due = true
-				} else if t, err := time.Parse(time.RFC3339, job.LastRun); err == nil {
-					due = now.Sub(t) >= time.Duration(job.EveryMinutes)*time.Minute
-				}
-			} else if job.Schedule != "" && now.Minute() != lastMinute {
-				if expr, err := parseCron(job.Schedule); err == nil && expr.matches(now) {
-					due = true
-				}
-			}
-			if due {
-				go c.execute(job)
-			}
+	for {
+		var now time.Time
+		select {
+		case <-ctx.Done():
+			return
+		case now = <-ticker.C:
 		}
-		lastMinute = now.Minute()
+		for _, job := range c.dueJobs(now) {
+			go func() {
+				if _, err := c.execute(ctx, job); err != nil {
+					c.s.audit("cron dispatch %s error=%v", job.Name, err)
+				}
+			}()
+		}
 	}
 }
 
-// --- tiny 5-field cron matcher: min hour dom mon dow; supports *, */n, a, a-b, a,b ---
+// dueJobs returns value snapshots. execute revalidates their generation before
+// reserving a run, so deleting/updating between selection and dispatch is safe.
+func (c *Cron) dueJobs(now time.Time) []cronJob {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopping {
+		return nil
+	}
+	minute := now.Unix() / 60
+	newMinute := !c.hasMinute || minute != c.lastMinute
+	c.lastMinute, c.hasMinute = minute, true
+	var jobs []cronJob
+	for _, job := range c.jobs {
+		due := false
+		if job.EveryMinutes > 0 {
+			if job.LastRun == "" {
+				due = true
+			} else if t, err := time.Parse(time.RFC3339, job.LastRun); err == nil {
+				due = now.Sub(t) >= time.Duration(job.EveryMinutes)*time.Minute
+			}
+		} else if newMinute {
+			expr, err := parseCron(job.Schedule)
+			due = err == nil && expr.matches(now)
+		}
+		if due {
+			jobs = append(jobs, job)
+		}
+	}
+	return jobs
+}
 
-type cronExpr struct{ fields [5]string }
+// Five fields: min hour dom mon dow. Lists accept *, a, a-b and their /n
+// steps; a/n means a through the field maximum. Sunday is either 0 or 7.
+type cronExpr struct {
+	fields [5]uint64
+	domAny bool
+	dowAny bool
+}
 
 func parseCron(s string) (cronExpr, error) {
 	parts := strings.Fields(s)
 	if len(parts) != 5 {
 		return cronExpr{}, fmt.Errorf("cron schedule must have 5 fields: min hour dom mon dow")
 	}
-	var e cronExpr
-	copy(e.fields[:], parts)
+	e := cronExpr{domAny: parts[2] == "*", dowAny: parts[4] == "*"}
 	ranges := [][2]int{{0, 59}, {0, 23}, {1, 31}, {1, 12}, {0, 7}}
-	for i, f := range e.fields {
-		for _, part := range strings.Split(f, ",") {
-			base := part
-			if j := strings.Index(part, "/"); j >= 0 {
-				base = part[:j]
-				if n, err := strconv.Atoi(part[j+1:]); err != nil || n <= 0 {
-					return e, fmt.Errorf("bad cron step in %q", f)
-				}
-			}
-			if base == "*" {
-				continue
-			}
-			lo, hi := base, base
-			if strings.Contains(base, "-") {
-				lo, hi, _ = strings.Cut(base, "-")
-			}
-			for _, v := range []string{lo, hi} {
-				n, err := strconv.Atoi(v)
-				if err != nil || n < ranges[i][0] || n > ranges[i][1] {
-					return e, fmt.Errorf("cron field %q out of range %d-%d", f, ranges[i][0], ranges[i][1])
-				}
-			}
+	for i, f := range parts {
+		values, err := parseCronField(f, ranges[i][0], ranges[i][1])
+		if err != nil {
+			return cronExpr{}, fmt.Errorf("cron field %d (%q): %w", i+1, f, err)
 		}
+		e.fields[i] = values
+	}
+	if e.fields[4]&(1<<7) != 0 {
+		e.fields[4] |= 1 // normalize Sunday's alias
 	}
 	return e, nil
 }
 
 func (e cronExpr) matches(t time.Time) bool {
-	dow := int(t.Weekday())
-	vals := [5]int{t.Minute(), t.Hour(), t.Day(), int(t.Month()), dow}
-	if e.fields[4] != "*" && !fieldMatches(e.fields[4], dow) && dow == 0 && fieldMatches(e.fields[4], 7) {
-		vals[4] = 7
+	if e.fields[0]&(1<<t.Minute()) == 0 || e.fields[1]&(1<<t.Hour()) == 0 || e.fields[3]&(1<<int(t.Month())) == 0 {
+		return false
 	}
-	for i, f := range e.fields {
-		if !fieldMatches(f, vals[i]) {
-			return false
-		}
+	dom := e.fields[2]&(1<<t.Day()) != 0
+	dow := e.fields[4]&(1<<int(t.Weekday())) != 0
+	if e.domAny {
+		return dow
 	}
-	return true
+	if e.dowAny {
+		return dom
+	}
+	return dom || dow
 }
 
-func fieldMatches(field string, val int) bool {
+func cronNumber(s string) (int, error) {
+	if s == "" || strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return 0, fmt.Errorf("invalid number %q", s)
+	}
+	return strconv.Atoi(s)
+}
+
+func parseCronField(field string, min, max int) (uint64, error) {
+	var values uint64
 	for _, part := range strings.Split(field, ",") {
 		step := 1
-		if i := strings.Index(part, "/"); i >= 0 {
-			n, err := strconv.Atoi(part[i+1:])
+		base, stepText, hasStep := strings.Cut(part, "/")
+		if hasStep {
+			n, err := cronNumber(stepText)
 			if err != nil || n <= 0 {
-				continue
+				return 0, fmt.Errorf("invalid step in %q", part)
 			}
 			step = n
-			part = part[:i]
 		}
-		lo, hi := val, val
-		if part == "*" {
-			lo, hi = 0, 59
-		} else if strings.Contains(part, "-") {
-			a, b, _ := strings.Cut(part, "-")
-			lo, _ = strconv.Atoi(a)
-			hi, _ = strconv.Atoi(b)
-		} else {
-			n, err := strconv.Atoi(part)
+		lo, hi := min, max
+		if base != "*" {
+			a, b, isRange := strings.Cut(base, "-")
+			n, err := cronNumber(a)
 			if err != nil {
-				continue
+				return 0, err
 			}
-			lo, hi = n, n
+			lo = n
+			if isRange {
+				hi, err = cronNumber(b)
+				if err != nil {
+					return 0, err
+				}
+			} else if !hasStep {
+				hi = lo
+			}
 		}
-		if val >= lo && val <= hi && (val-lo)%step == 0 {
-			return true
+		if lo < min || hi > max || lo > hi {
+			return 0, fmt.Errorf("range %d-%d must be ascending and within %d-%d", lo, hi, min, max)
+		}
+		for n := lo; n <= hi; n++ {
+			if (n-lo)%step == 0 {
+				values |= uint64(1) << n
+			}
 		}
 	}
-	return false
+	return values, nil
 }

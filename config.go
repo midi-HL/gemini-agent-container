@@ -3,16 +3,16 @@ package main
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 )
 
-// Minimal TOML subset: [section] + key = value (string/int/bool).
-// Enough for this app's config; comments preserved on rewrite only for
-// untouched lines is not attempted — config_set rewrites the whole file
-// with a .bak backup, keeping a header comment.
+// Minimal TOML subset: [section] + key = value (quoted string/int/float/bool).
+// Names are bare [A-Za-z0-9_-]+ identifiers; the empty section is the root.
+// config_set rewrites the file with a checked .bak backup and header comment.
 
 type Config struct {
 	mu   sync.Mutex
@@ -23,59 +23,118 @@ type Config struct {
 func LoadConfig(path string) (*Config, error) {
 	c := &Config{path: path, data: map[string]map[string]any{}}
 	b, err := os.ReadFile(path)
-	if err != nil {
+	if os.IsNotExist(err) {
 		return c, nil
 	}
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
 	section := ""
-	for _, line := range strings.Split(string(b), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+	for i, raw := range strings.Split(string(b), "\n") {
+		lineError := func(err error) (*Config, error) {
+			return nil, fmt.Errorf("config %s: line %d: %w", path, i+1, err)
+		}
+		line, err := configLine(raw)
+		if err != nil {
+			return lineError(err)
+		}
+		if line == "" {
 			continue
 		}
-		if len(line) >= 2 && strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+		if strings.HasPrefix(line, "[") {
+			if !strings.HasSuffix(line, "]") {
+				return lineError(fmt.Errorf("invalid section header"))
+			}
 			section = strings.TrimSpace(line[1 : len(line)-1])
+			if !configNameOK.MatchString(section) {
+				return lineError(fmt.Errorf("invalid section name"))
+			}
 			continue
 		}
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
-			continue
+			return lineError(fmt.Errorf("expected key = value"))
 		}
 		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		// strip inline comment outside quotes (simple)
-		if !strings.HasPrefix(v, "\"") {
-			if i := strings.Index(v, " #"); i >= 0 {
-				v = strings.TrimSpace(v[:i])
-			}
+		if !configNameOK.MatchString(k) {
+			return lineError(fmt.Errorf("invalid key name"))
+		}
+		value, err := parseValue(strings.TrimSpace(v))
+		if err != nil {
+			return lineError(err)
 		}
 		if c.data[section] == nil {
 			c.data[section] = map[string]any{}
 		}
-		c.data[section][k] = parseValue(v)
+		c.data[section][k] = value
 	}
 	return c, nil
 }
 
-func parseValue(v string) any {
-	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
-		if s, err := strconv.Unquote(v); err == nil {
-			return s
+var configNameOK = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// Strip comments only outside double-quoted (escaped) or single-quoted
+// (literal) strings, including comments after section headers.
+func configLine(raw string) (string, error) {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if quote == '"' && escaped {
+			escaped = false
+			continue
 		}
-		return v[1 : len(v)-1]
+		if quote != 0 {
+			if quote == '"' && ch == '\\' {
+				escaped = true
+			} else if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '#':
+			return strings.TrimSpace(raw[:i]), nil
+		case '"', '\'':
+			quote = ch
+		}
+	}
+	if quote != 0 {
+		return "", fmt.Errorf("unterminated quoted string")
+	}
+	return strings.TrimSpace(raw), nil
+}
+
+func parseValue(v string) (any, error) {
+	if v == "" {
+		return nil, fmt.Errorf("value required")
+	}
+	if v[0] == '"' {
+		s, err := strconv.Unquote(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid quoted string: %w", err)
+		}
+		return s, nil
+	}
+	if v[0] == '\'' {
+		if len(v) < 2 || v[len(v)-1] != '\'' || strings.ContainsRune(v[1:len(v)-1], '\'') {
+			return nil, fmt.Errorf("invalid literal string")
+		}
+		return v[1 : len(v)-1], nil
 	}
 	if v == "true" {
-		return true
+		return true, nil
 	}
 	if v == "false" {
-		return false
+		return false, nil
 	}
 	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-		return n
+		return n, nil
 	}
 	if f, err := strconv.ParseFloat(v, 64); err == nil {
-		return f
+		return f, nil
 	}
-	return v
+	return nil, fmt.Errorf("unsupported value (expected quoted string, number or boolean)")
 }
 
 func (c *Config) Get(section, key string) (any, bool) {
@@ -119,13 +178,27 @@ func (c *Config) GetBool(section, key string, def bool) bool {
 }
 
 func (c *Config) Set(section, key string, value any) error {
+	if (section != "" && !configNameOK.MatchString(section)) || !configNameOK.MatchString(key) {
+		return fmt.Errorf("section/key names must be [A-Za-z0-9_-]+ (empty section means root)")
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.data[section] == nil {
-		c.data[section] = map[string]any{}
+	data := make(map[string]map[string]any, len(c.data)+1)
+	for s, values := range c.data {
+		data[s] = make(map[string]any, len(values))
+		for k, v := range values {
+			data[s][k] = v
+		}
 	}
-	c.data[section][key] = value
-	return c.saveLocked()
+	if data[section] == nil {
+		data[section] = map[string]any{}
+	}
+	data[section][key] = value
+	if err := c.saveLocked(data); err != nil {
+		return err
+	}
+	c.data = data
+	return nil
 }
 
 func (c *Config) Dump() string {
@@ -135,10 +208,14 @@ func (c *Config) Dump() string {
 }
 
 func (c *Config) renderLocked() string {
+	return renderConfig(c.data)
+}
+
+func renderConfig(data map[string]map[string]any) string {
 	var b strings.Builder
 	b.WriteString("# gemini-agent-container config. Gemini can edit this via config_get/config_set.\n")
-	sections := make([]string, 0, len(c.data))
-	for s := range c.data {
+	sections := make([]string, 0, len(data))
+	for s := range data {
 		sections = append(sections, s)
 	}
 	sort.Strings(sections)
@@ -146,13 +223,13 @@ func (c *Config) renderLocked() string {
 		if s != "" {
 			fmt.Fprintf(&b, "\n[%s]\n", s)
 		}
-		keys := make([]string, 0, len(c.data[s]))
-		for k := range c.data[s] {
+		keys := make([]string, 0, len(data[s]))
+		for k := range data[s] {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			fmt.Fprintf(&b, "%s = %s\n", k, formatValue(c.data[s][k]))
+			fmt.Fprintf(&b, "%s = %s\n", k, formatValue(data[s][k]))
 		}
 	}
 	return b.String()
@@ -176,9 +253,17 @@ func formatValue(v any) string {
 	}
 }
 
-func (c *Config) saveLocked() error {
-	if b, err := os.ReadFile(c.path); err == nil {
-		_ = os.WriteFile(c.path+".bak", b, 0o644)
+func (c *Config) saveLocked(data map[string]map[string]any) error {
+	b, err := os.ReadFile(c.path)
+	if err == nil {
+		if err := atomicWriteFile(c.path+".bak", b, 0o600, nil); err != nil {
+			return fmt.Errorf("backup config %s: %w", c.path, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("read config before save %s: %w", c.path, err)
 	}
-	return os.WriteFile(c.path, []byte(c.renderLocked()), 0o644)
+	if err := atomicWriteFile(c.path, []byte(renderConfig(data)), 0o600, nil); err != nil {
+		return fmt.Errorf("save config %s: %w", c.path, err)
+	}
+	return nil
 }
