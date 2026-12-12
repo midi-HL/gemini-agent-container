@@ -7,8 +7,29 @@ $bin = Join-Path $dir "gemini-agent.exe"
 if (-not (Test-Path $bin)) { $bin = (Get-ChildItem $dir -Filter "gemini-agent-windows-*.exe" | Select-Object -First 1).FullName }
 $script:proc = $null
 function Start-Agent {
-  if ($script:proc -and -not $script:proc.HasExited) { return }
-  $script:proc = Start-Process -FilePath $bin -WorkingDirectory $dir -WindowStyle Hidden -PassThru
+  if ($script:proc -and -not $script:proc.HasExited) { return $true }
+  try {
+    $logDir = Join-Path $dir "workspace\logs"
+    New-Item -ItemType Directory -Path $logDir -Force -ErrorAction Stop | Out-Null
+    if (-not $bin -or -not (Test-Path -LiteralPath $bin -PathType Leaf)) {
+      throw "No gemini-agent Windows binary found."
+    }
+    $stderrLog = Join-Path $logDir "server.stderr.log"
+    if (Test-Path -LiteralPath $stderrLog) {
+      Move-Item -LiteralPath $stderrLog -Destination ($stderrLog + ".1") -Force -ErrorAction Stop
+    }
+    $script:proc = Start-Process -FilePath $bin -ArgumentList @("--dir", ('"' + $dir + '"')) -WorkingDirectory $dir -WindowStyle Hidden -PassThru -RedirectStandardError $stderrLog -RedirectStandardOutput (Join-Path $logDir "server.stdout.log") -ErrorAction Stop
+    Start-Sleep -Milliseconds 1000
+    $script:proc.Refresh()
+    if ($script:proc.HasExited) {
+      throw "Agent failed to start (exit $($script:proc.ExitCode)); see $stderrLog"
+    }
+    return $true
+  } catch {
+    $script:proc = $null
+    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Gemini Agent startup failed") | Out-Null
+    return $false
+  }
 }
 function Stop-Agent {
   if ($script:proc -and -not $script:proc.HasExited) { Stop-Process -Id $script:proc.Id -Force }
@@ -29,5 +50,5 @@ $menu.Items.Add("Copy MCP path", $null, {
 $menu.Items.Add("Open workspace", $null, { Start-Process explorer.exe (Join-Path $dir "workspace") }) | Out-Null
 $menu.Items.Add("Quit", $null, { Stop-Agent; $icon.Visible = $false; [System.Windows.Forms.Application]::Exit() }) | Out-Null
 $icon.ContextMenuStrip = $menu
-Start-Agent
+if (-not (Start-Agent)) { exit 1 }
 [System.Windows.Forms.Application]::Run()

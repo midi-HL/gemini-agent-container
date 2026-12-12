@@ -13,14 +13,20 @@ time.sleep(1.5)
 secret = open(APP + "/workspace/secret.key").read().strip()
 URL = f"http://127.0.0.1:18765/mcp/{secret}"
 _id = 0
+_session = None
 fails = []
 
 def rpc(method, params=None):
-    global _id
+    global _id, _session
     _id += 1
     body = json.dumps({"jsonrpc": "2.0", "id": _id, "method": method, "params": params or {}}).encode()
-    req = urllib.request.Request(URL, data=body, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if _session:
+        headers["Mcp-Session-Id"] = _session
+    req = urllib.request.Request(URL, data=body, headers=headers)
     with urllib.request.urlopen(req, timeout=30) as r:
+        if r.headers.get("Mcp-Session-Id"):
+            _session = r.headers["Mcp-Session-Id"]
         return json.loads(r.read())
 
 def tool(name, args=None):
