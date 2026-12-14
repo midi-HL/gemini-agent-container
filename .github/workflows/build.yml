@@ -32,7 +32,7 @@ jobs:
           status=$?
           cat vet-test.log
           if [ $status -ne 0 ]; then
-            tail -c 3000 vet-test.log | python3 -c 'import sys; s=sys.stdin.read(); s=s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"); print("::error title=vet+test failed::"+s)'
+            grep -E 'FAIL|panic|\.go:[0-9]+' vet-test.log | tail -c 3000 | python3 -c 'import sys; s=sys.stdin.read(); s=s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"); print("::error title=vet+test failed::"+s)'
             exit $status
           fi
       - name: build
