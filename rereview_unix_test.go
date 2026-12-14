@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestRereviewStartScriptColdAndFailure(t *testing.T) {
@@ -69,6 +70,10 @@ func TestRereviewStartScriptColdAndFailure(t *testing.T) {
 }
 
 func TestStartScriptPIDIdentity(t *testing.T) {
+	if os.Getenv("GO_WANT_PID_HELPER") == "1" {
+		time.Sleep(time.Minute)
+		return
+	}
 	if _, err := os.Stat("/proc/self/exe"); err != nil {
 		t.Skip("requires procfs executable identity")
 	}
@@ -76,11 +81,9 @@ func TestStartScriptPIDIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sleep, err := exec.LookPath("sleep")
-	if err != nil {
-		t.Fatal(err)
-	}
-	binary, err := os.ReadFile(sleep)
+	// A renamed uutils sleep dispatches to "test" for this filename and
+	// exits immediately. Run a private copy of this test executable instead.
+	binary, err := os.ReadFile("/proc/self/exe")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +92,8 @@ func TestStartScriptPIDIdentity(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, name), binary, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	running := exec.Command("./"+name, "30")
+	running := exec.Command("./"+name, "-test.run=^TestStartScriptPIDIdentity$")
+	running.Env = append(os.Environ(), "GO_WANT_PID_HELPER=1")
 	running.Dir = dir
 	if err := running.Start(); err != nil {
 		t.Fatal(err)
@@ -99,11 +103,15 @@ func TestStartScriptPIDIdentity(t *testing.T) {
 		_ = running.Wait()
 	}()
 	livePID := strconv.Itoa(running.Process.Pid)
-	for _, tc := range []struct{ name, dir, pid string }{
-		{"this install", dir, livePID},
-		{"other install with same binary name", t.TempDir(), livePID},
-		{"unrelated process", t.TempDir(), strconv.Itoa(os.Getpid())},
-		{"process group", t.TempDir(), "0"},
+	for _, tc := range []struct {
+		name, dir, pid string
+		replace        bool
+	}{
+		{"this install", dir, livePID, false},
+		{"other install with same binary name", t.TempDir(), livePID, false},
+		{"unrelated process", t.TempDir(), strconv.Itoa(os.Getpid()), false},
+		{"process group", t.TempDir(), "0", false},
+		{"this install after replacement", dir, livePID, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(tc.dir, "start.sh"), script, 0o700); err != nil {
@@ -112,7 +120,13 @@ func TestStartScriptPIDIdentity(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(tc.dir, "gemini-agent.pid"), []byte(tc.pid+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if tc.dir != dir {
+			if tc.replace {
+				// Linux now reports the old executable with a " (deleted)" suffix.
+				if err := os.Remove(filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.dir != dir || tc.replace {
 				// A predictable exit code proves that the launch was attempted.
 				if err := os.WriteFile(filepath.Join(tc.dir, name), []byte("#!/bin/sh\nexit 17\n"), 0o700); err != nil {
 					t.Fatal(err)
