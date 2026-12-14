@@ -35,6 +35,145 @@ func relayTestResult(w http.ResponseWriter, id json.RawMessage, result string) {
 	fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, id, result)
 }
 
+func pagedToolsRelay(t *testing.T, page func(context.Context, int, map[string]string) string) *Relay {
+	t.Helper()
+	var lists atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string
+			ID     json.RawMessage
+			Params json.RawMessage
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		switch req.Method {
+		case "initialize":
+			relayTestResult(w, req.ID, `{}`)
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			var params map[string]string
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				t.Error(err)
+				return
+			}
+			relayTestResult(w, req.ID, page(r.Context(), int(lists.Add(1)), params))
+		default:
+			t.Errorf("unexpected method %q", req.Method)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	s := testServer(t)
+	relayTestConfig(t, s.relay, relayConfig{Name: "paged", URL: srv.URL})
+	return s.relay
+}
+
+func TestRelayToolsPagination(t *testing.T) {
+	r := pagedToolsRelay(t, func(_ context.Context, n int, params map[string]string) string {
+		switch n {
+		case 1:
+			if _, ok := params["cursor"]; ok {
+				t.Error("sent a cursor for the first page")
+			}
+			return `{"tools":[{"name":"one","description":"first"}],"nextCursor":" page /2 "}`
+		case 2:
+			if params["cursor"] != " page /2 " {
+				t.Errorf("lost opaque cursor: %v", params)
+			}
+			return `{"tools":[],"nextCursor":"three"}`
+		case 3:
+			if params["cursor"] != "three" {
+				t.Errorf("wrong third cursor: %v", params)
+			}
+			return `{"tools":[{"name":"two"},{"name":"three","description":"last"}],"nextCursor":""}`
+		default:
+			t.Error("requested another page after empty cursor")
+			return `{"tools":[]}`
+		}
+	})
+	out, err := r.Tools("paged")
+	if err != nil || out != "paged tools (3):\n- one: first\n- two: \n- three: last" {
+		t.Fatalf("pagination: %q, %v", out, err)
+	}
+}
+
+func TestRelayToolsCountBeyondOutputLimit(t *testing.T) {
+	desc := strings.Repeat("界", 50)
+	r := pagedToolsRelay(t, func(_ context.Context, n int, _ map[string]string) string {
+		cursor := ""
+		if n < 3 {
+			cursor = fmt.Sprintf(`,"nextCursor":"%d"`, n)
+		}
+		return fmt.Sprintf(`{"tools":[{"name":"tool%d","description":%q}]%s}`, n, desc, cursor)
+	})
+	if err := r.s.cfg.Set("limits", "max_output_chars", int64(96)); err != nil {
+		t.Fatal(err)
+	}
+	complete := "paged tools (3):\n- tool1: " + desc + "\n- tool2: " + desc + "\n- tool3: " + desc
+	if got, err := r.Tools("paged"); err != nil || got != r.s.truncate(complete) {
+		t.Fatalf("incorrect paginated output: %q, %v", got, err)
+	}
+}
+
+func TestRelayToolsBadPaginationEvicts(t *testing.T) {
+	for _, tc := range []struct {
+		name, cursor string
+	}{
+		{"number", "42"}, {"null", "null"}, {"object", "{}"}, {"cycle", `"first"`}, {"runaway", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := pagedToolsRelay(t, func(_ context.Context, n int, _ map[string]string) string {
+				if n == 1 {
+					return `{"tools":[{"name":"incomplete"}],"nextCursor":"first"}`
+				}
+				if tc.name == "cycle" && n == 2 {
+					return `{"tools":[],"nextCursor":"second"}`
+				}
+				if tc.name == "runaway" && n <= 100 {
+					return fmt.Sprintf(`{"tools":[],"nextCursor":"page%d"}`, n)
+				}
+				if n > 100 || (tc.name == "cycle" && n > 3) {
+					t.Error("pagination did not stop")
+					return `{"tools":[]}`
+				}
+				return `{"tools":[],"nextCursor":` + tc.cursor + `}`
+			})
+			out, err := r.Tools("paged")
+			if err == nil || out != "" || !strings.Contains(err.Error(), "tools/list") {
+				t.Fatalf("expected pagination error without partial results: %q, %v", out, err)
+			}
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.clients["paged"] != nil {
+				t.Error("broken client still cached")
+			}
+		})
+	}
+}
+
+func TestRelayToolsLaterPageDeadline(t *testing.T) {
+	var requested atomic.Bool
+	r := pagedToolsRelay(t, func(ctx context.Context, n int, _ map[string]string) string {
+		if n == 1 {
+			return `{"tools":[],"nextCursor":"second"}`
+		}
+		requested.Store(true)
+		select {
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+			t.Error("second page did not inherit caller deadline")
+		}
+		return `{"tools":[]}`
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := r.ToolsContext(ctx, "paged"); !errors.Is(err, context.DeadlineExceeded) || !requested.Load() {
+		t.Fatalf("expected a timeout on the second page: %v", err)
+	}
+}
+
 func TestRelayHTTPValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

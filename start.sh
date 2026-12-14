@@ -1,18 +1,45 @@
 #!/bin/sh
 # Start gemini-agent-container in background (Linux / phone server).
 set -eu
+unset CDPATH
 cd "$(dirname "$0")" || exit 1
 umask 077
 mkdir -p workspace/logs
+
+agent_running() {
+  case "$1" in
+    ''|0*|*[!0-9]*) return 1 ;;
+  esac
+  kill -0 "$1" 2>/dev/null || return 1
+
+  # A live PID can belong to another program or another installation.
+  # Compare executable identity, including when the local binary is a symlink.
+  executable="/proc/$1/exe"
+  if [ ! -e "$executable" ]; then
+    # Some systems expose argv but not the executable link. Without
+    # procfs keep the liveness check.
+    [ -r "/proc/$1/cmdline" ] || return 0
+    executable=$(tr '\000' '\n' < "/proc/$1/cmdline" | sed -n '1p')
+    case "$executable" in
+      '') return 1 ;; # exited process
+      /*) ;;
+      *) executable="/proc/$1/cwd/$executable" ;;
+    esac
+  fi
+  for binary in ./gemini-agent ./gemini-agent-linux-*; do
+    if [ -f "$binary" ] && [ "$binary" -ef "$executable" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 if [ -f gemini-agent.pid ]; then
   pid=
   read -r pid < gemini-agent.pid || true
-  case "$pid" in
-    ''|*[!0-9]*) ;;
-    *) if kill -0 "$pid" 2>/dev/null; then
-         echo "already running pid $pid"; exit 0
-       fi ;;
-  esac
+  if agent_running "$pid"; then
+    echo "already running pid $pid"; exit 0
+  fi
 fi
 BIN=./gemini-agent
 if [ ! -f "$BIN" ] || [ ! -x "$BIN" ]; then

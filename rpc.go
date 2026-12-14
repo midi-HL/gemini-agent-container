@@ -194,7 +194,7 @@ func (s *Server) handleRPC(parent context.Context, req rpcRequest) *rpcResponse 
 	case "tools/call":
 		name, args, err := parseToolCall(req.Params)
 		if err != nil {
-			resp.Error = &rpcError{Code: -32602, Message: err.Error()}
+			resp.Error = &rpcError{Code: -32602, Message: s.truncate(s.redact(err.Error()))}
 			break
 		}
 		text, isErr := s.callTool(ctx, name, args)

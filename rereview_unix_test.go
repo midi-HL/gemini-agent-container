@@ -67,3 +67,117 @@ func TestRereviewStartScriptColdAndFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestStartScriptPIDIdentity(t *testing.T) {
+	if _, err := os.Stat("/proc/self/exe"); err != nil {
+		t.Skip("requires procfs executable identity")
+	}
+	script, err := os.ReadFile("start.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.ReadFile(sleep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	const name = "gemini-agent-linux-test"
+	if err := os.WriteFile(filepath.Join(dir, name), binary, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	running := exec.Command("./"+name, "30")
+	running.Dir = dir
+	if err := running.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = running.Process.Kill()
+		_ = running.Wait()
+	}()
+	livePID := strconv.Itoa(running.Process.Pid)
+	for _, tc := range []struct{ name, dir, pid string }{
+		{"this install", dir, livePID},
+		{"other install with same binary name", t.TempDir(), livePID},
+		{"unrelated process", t.TempDir(), strconv.Itoa(os.Getpid())},
+		{"process group", t.TempDir(), "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(tc.dir, "start.sh"), script, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(tc.dir, "gemini-agent.pid"), []byte(tc.pid+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.dir != dir {
+				// A predictable exit code proves that the launch was attempted.
+				if err := os.WriteFile(filepath.Join(tc.dir, name), []byte("#!/bin/sh\nexit 17\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command("sh", "./start.sh")
+			cmd.Dir = tc.dir
+			out, err := cmd.CombinedOutput()
+			if tc.dir == dir {
+				if err != nil || strings.TrimSpace(string(out)) != "already running pid "+livePID {
+					t.Fatalf("existing agent not recognized: %q, %v", out, err)
+				}
+			} else if cmd.ProcessState.ExitCode() != 17 || !strings.Contains(string(out), "agent failed to start") {
+				t.Fatalf("stale PID blocked launch: %q, %v", out, err)
+			}
+		})
+	}
+}
+
+func TestStartScriptProcFallback(t *testing.T) {
+	script, err := os.ReadFile("start.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Use a temporary proc tree so both fallback paths run on Linux.
+	script = bytes.ReplaceAll(script, []byte("/proc/"), []byte("./proc/"))
+	dir := t.TempDir()
+	app := filepath.Join(dir, "app")
+	pid := strconv.Itoa(os.Getpid())
+	proc := filepath.Join(app, "proc", pid)
+	if err := os.MkdirAll(proc, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "start.sh"), script, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "gemini-agent.pid"), []byte(pid+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(app, "gemini-agent")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 17\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The script must resolve its own directory even with a matching CDPATH entry.
+	other := t.TempDir()
+	if err := os.Mkdir(filepath.Join(other, "app"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CDPATH", other)
+	for _, tc := range []struct{ name, argv0 string }{
+		{"unavailable", ""},
+		{"cmdline", bin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.argv0 != "" {
+				if err := os.WriteFile(filepath.Join(proc, "cmdline"), []byte(tc.argv0+"\x00--dir\x00"+app+"\x00"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command("sh", "app/start.sh")
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != "already running pid "+pid {
+				t.Fatalf("fallback failed: %q, %v", out, err)
+			}
+		})
+	}
+}
