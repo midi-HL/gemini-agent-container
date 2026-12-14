@@ -213,15 +213,30 @@ func argBool(a map[string]any, k string) bool {
 }
 
 func (s *Server) truncate(text string) string {
+	return truncateOutput(text, s.outputByteLimit(), 0)
+}
+
+// omitted counts bytes already discarded while collecting paginated output.
+func truncateOutput(text string, max int, omitted int64) string {
 	// Limits are byte budgets. Replace invalid input before fixing only the
 	// truncation boundary, so an invalid byte in the middle cannot erase output.
 	text = strings.ToValidUTF8(text, "\uFFFD")
-	max := s.outputByteLimit()
-	if len(text) <= max {
+	if len(text) <= max && omitted == 0 {
 		return text
 	}
+	// Making room for the suffix can add another digit to the omitted
+	// count. Each retry shortens the prefix by at least one whole rune.
 	cut := validUTF8Prefix(text, max)
-	return cut + fmt.Sprintf("\n...[truncated %d bytes]", len(text)-len(cut))
+	for {
+		suffix := fmt.Sprintf("\n...[truncated %d bytes]", omitted+int64(len(text)-len(cut)))
+		if len(suffix) > max {
+			return validUTF8Prefix(text, max)
+		}
+		if len(cut)+len(suffix) <= max {
+			return cut + suffix
+		}
+		cut = validUTF8Prefix(cut, max-len(suffix))
+	}
 }
 
 func (s *Server) outputByteLimit() int {
@@ -377,6 +392,13 @@ func (s *Server) checkCapability(name string, args map[string]any) error {
 }
 
 func (s *Server) callTool(ctx context.Context, name string, a map[string]any) (string, bool) {
+	// Apply the same final byte budget to successful results and all errors,
+	// including validation and cancellation before dispatch.
+	text, failed := s.dispatchTool(ctx, name, a)
+	return s.truncate(s.redact(text)), failed
+}
+
+func (s *Server) dispatchTool(ctx context.Context, name string, a map[string]any) (string, bool) {
 	if err := validateToolArgs(name, a); err != nil {
 		return "invalid arguments: " + err.Error(), true
 	}
@@ -472,9 +494,9 @@ func (s *Server) callTool(ctx context.Context, name string, a map[string]any) (s
 		if out != "" {
 			out += "\n"
 		}
-		return s.truncate(s.redact(out + "error: " + err.Error())), true
+		return out + "error: " + err.Error(), true
 	}
-	return s.truncate(s.redact(out)), false
+	return out, false
 }
 
 func summarizeArgs(a map[string]any) string {
@@ -941,19 +963,22 @@ func (s *Server) configSet(key string, value any) (string, error) {
 			return "", fmt.Errorf("permissions.full_access must be boolean")
 		}
 	}
-	if sec == "limits" {
-		max := float64(0)
-		switch k {
-		case "shell_timeout_seconds":
-			max = 3600
-		case "max_output_chars":
-			max = maxResponseBytes / 2
+	var max float64
+	switch key {
+	case "server.port":
+		max = 65535
+	case "limits.shell_timeout_seconds":
+		max = 3600
+	case "limits.max_output_chars":
+		max = maxResponseBytes / 2
+	}
+	if max != 0 {
+		n, ok := value.(float64)
+		if !ok || math.IsNaN(n) || n < 1 || n > max || math.Trunc(n) != n {
+			return "", fmt.Errorf("%s must be an integer between 1 and %g", key, max)
 		}
-		if max != 0 {
-			n, ok := value.(float64)
-			if !ok || math.IsNaN(n) || n < 1 || n > max || math.Trunc(n) != n {
-				return "", fmt.Errorf("%s must be an integer between 1 and %g", key, max)
-			}
+		if key == "server.port" {
+			value = int64(n) // JSON numbers arrive as float64, TOML integers as int64.
 		}
 	}
 	if err := s.cfg.Set(sec, k, value); err != nil {
@@ -984,13 +1009,11 @@ func (s *Server) readFile(workspace, path string, offset, limit int) (string, er
 		line, rest, more := strings.Cut(text, "\n")
 		if lineNumber >= offset {
 			if limit > 0 && emitted >= limit {
-				sb.WriteString("...[more lines, use offset]\n")
-				break
+				return withReadNotice(sb.String(), "...[more lines, use offset]\n", budget), nil
 			}
 			if !appendBounded(&sb, strconv.Itoa(lineNumber)+"\t", budget) ||
 				!appendBounded(&sb, line, budget) || !appendBounded(&sb, "\n", budget) {
-				sb.WriteString("\n...[truncated; use offset/limit]\n")
-				break
+				return withReadNotice(sb.String(), "\n...[truncated; use offset/limit]\n", budget), nil
 			}
 			emitted++
 		}
@@ -1002,11 +1025,19 @@ func (s *Server) readFile(workspace, path string, offset, limit int) (string, er
 	return sb.String(), nil
 }
 
+func withReadNotice(text, notice string, budget int) string {
+	if len(notice) > budget {
+		return text // appendBounded already enforced the budget
+	}
+	return validUTF8Prefix(text, budget-len(notice)) + notice
+}
+
 func appendBounded(b *strings.Builder, text string, budget int) bool {
 	remaining := budget - b.Len()
 	if remaining < 0 {
 		return false
 	}
+	text = strings.ToValidUTF8(text, "\uFFFD")
 	if len(text) <= remaining {
 		b.WriteString(text)
 		return true
@@ -1195,7 +1226,7 @@ func (s *Server) search(ctx context.Context, workspace, query, path string, useR
 		sort.Strings(details)
 		out = fmt.Sprintf("[partial search: skipped %d item(s); %s]\n", skipped, strings.Join(details, "; ")) + out
 	}
-	return out, nil
+	return validUTF8Prefix(out, outputBudget), nil
 }
 
 func min(a, b int) int {

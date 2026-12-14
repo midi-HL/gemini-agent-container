@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestCommandExitErrorSurvivesTreeCleanup(t *testing.T) {
@@ -349,6 +352,107 @@ func TestTruncateRetainsTextAfterInvalidUTF8(t *testing.T) {
 	out := s.truncate("a\xff" + strings.Repeat("z", 100))
 	if !strings.Contains(out, "zzzz") {
 		t.Error("invalid UTF-8 in the middle discarded valid following output")
+	}
+}
+
+func TestTruncateCountsSuffixAndUTF8(t *testing.T) {
+	s := testServer(t)
+	const hard = maxResponseBytes / 2
+	for _, tc := range []struct {
+		name  string
+		limit int
+		text  string
+	}{
+		{"exact", 6, "你好"},
+		{"tiny", 2, "a🙂b"},
+		{"shorter than suffix", 20, strings.Repeat("x", 101)},
+		{"digit change", 64, strings.Repeat("a", 150)},
+		{"multibyte", 64, strings.Repeat("🙂", 100)},
+		{"invalid bytes", 64, "a\xffb" + strings.Repeat("界", 100)},
+		{"hard cap", maxResponseBytes, strings.Repeat("a", hard+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := s.cfg.Set("limits", "max_output_chars", int64(tc.limit)); err != nil {
+				t.Fatal(err)
+			}
+			limit := min(tc.limit, hard)
+			got := s.truncate(tc.text)
+			if len(got) > limit || !utf8.ValidString(got) {
+				t.Fatalf("got %d bytes (valid UTF-8 %t), limit %d", len(got), utf8.ValidString(got), limit)
+			}
+			normalized := strings.ToValidUTF8(tc.text, "\uFFFD")
+			if len(normalized) <= limit || limit <= 20 {
+				if got != validUTF8Prefix(normalized, limit) {
+					t.Fatalf("bad prefix: %q", got)
+				}
+				return
+			}
+			prefix, suffix, ok := strings.Cut(got, "\n...[truncated ")
+			want := fmt.Sprintf("%d bytes]", len(normalized)-len(prefix))
+			if !ok || suffix != want || !strings.HasPrefix(normalized, prefix) || len(got) < limit-3 {
+				t.Fatalf("incorrect truncation: prefix length %d, suffix %q, want %q", len(prefix), suffix, want)
+			}
+		})
+	}
+}
+
+func TestToolOutputHardLimit(t *testing.T) {
+	s := testServer(t)
+	if err := s.cfg.Set("limits", "max_output_chars", int64(maxResponseBytes)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.cfg.Set("permissions", "sensitive_block", false); err != nil {
+		t.Fatal(err)
+	}
+	const hard = maxResponseBytes / 2
+	large := "needle" + strings.Repeat("界", hard/3+50)
+	if err := os.WriteFile(filepath.Join(s.wsDir, "todo.md"), []byte(large), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	check := func(name, out string, err error) {
+		t.Helper()
+		if err != nil || len(out) > hard || !utf8.ValidString(out) || !strings.Contains(out, "needle") {
+			t.Errorf("%s returned %d bytes, valid UTF-8 %t, error %v", name, len(out), utf8.ValidString(out), err)
+		}
+	}
+	out, err := s.readFile(s.wsDir, "todo.md", 0, 0)
+	check("readFile", out, err)
+	out, err = s.search(ctx, s.wsDir, "needle", "todo.md", false)
+	check("search", out, err)
+	for _, tool := range []string{"read", "search", "todo_list"} {
+		args := map[string]any{"path": "todo.md", "query": "needle"}
+		check(tool, rereviewTool(t, s, "", tool, args), nil)
+	}
+	if out, failed := s.callTool(ctx, large, map[string]any{}); !failed || len(out) > hard || !utf8.ValidString(out) {
+		t.Errorf("unbounded validation error: %d bytes", len(out))
+	}
+	w := testHTTP(s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+large+`"}}`)
+	var resp rpcResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Error == nil || resp.Error.Code != -32602 || len(resp.Error.Message) > hard {
+		t.Errorf("invalid or unbounded RPC argument error, response length %d", w.Body.Len())
+	}
+}
+
+func TestToolSmallOutputLimit(t *testing.T) {
+	s := testServer(t)
+	if err := s.cfg.Set("limits", "max_output_chars", int64(64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.wsDir, "page.txt"), []byte(strings.Repeat("a", 58)+"\nnext"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.readFile(s.wsDir, "page.txt", 1, 1)
+	if err != nil || len(got) > 64 || !strings.Contains(got, "more lines") {
+		t.Fatalf("pagination marker outside limit: %q, %v", got, err)
+	}
+	if err := s.cfg.Set("limits", "max_output_chars", int64(3)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if out, failed := s.callTool(ctx, "read", map[string]any{"path": "page.txt"}); !failed || len(out) > 3 {
+		t.Errorf("unbounded cancellation error: %q", out)
 	}
 }
 
