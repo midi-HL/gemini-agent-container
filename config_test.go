@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -8,6 +9,78 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestConfigSetServerPort(t *testing.T) {
+	s := testServer(t)
+	before := s.cfg.Dump()
+	set := func(value any) (string, bool) {
+		return s.callTool(context.Background(), "config_set", map[string]any{"key": "server.port", "value": value})
+	}
+	for _, value := range []any{"8765", false, 8765.9, -1.0, 0.0, 65536.0, 1e30} {
+		if out, failed := set(value); !failed || !strings.Contains(out, "server.port") {
+			t.Errorf("invalid port %v: failed=%t output=%q", value, failed, out)
+		}
+	}
+	if s.cfg.Dump() != before {
+		t.Fatal("invalid port changed configuration")
+	}
+	if _, err := os.Stat(s.cfg.path + ".bak"); !os.IsNotExist(err) {
+		t.Fatal("rejected port reached persistence")
+	}
+	for _, port := range []int{1, 65535} {
+		if out, failed := set(float64(port)); failed {
+			t.Fatalf("rejected valid port %d: %s", port, out)
+		}
+		reloaded, err := LoadConfig(s.cfg.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := reloaded.Get("server", "port"); got != int64(port) {
+			t.Errorf("persisted port = %#v, want integer %d", got, port)
+		}
+	}
+}
+
+func TestStartupRejectsInvalidServerPort(t *testing.T) {
+	for _, value := range []string{`"8765"`, "true", "8765.9", "8765.0", "0", "-1", "65536", "4294976061"} {
+		t.Run(value, func(t *testing.T) {
+			// A malformed host also prevents binding if port validation regresses.
+			dir := t.TempDir()
+			ws := filepath.Join(dir, "workspace")
+			if err := os.Mkdir(ws, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			config := "[server]\nlisten = \"invalid host\"\nport = " + value + "\n"
+			if err := os.WriteFile(filepath.Join(ws, "config.toml"), []byte(config), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(false, 0, dir); err == nil || !strings.Contains(err.Error(), "server.port") {
+				t.Fatalf("expected port error for %s, got %v", value, err)
+			}
+		})
+	}
+}
+
+func TestHTTPPortSelection(t *testing.T) {
+	c := configFixture(t, "[other]\nport = 12.5\n")
+	if got, err := c.httpPort(0); got != 8765 || err != nil || c.GetInt("other", "port", 0) != 12 {
+		t.Fatalf("missing port default or unrelated GetInt changed: %d, %v", got, err)
+	}
+	c = configFixture(t, "[server]\nport = 1234\n")
+	if got, err := c.httpPort(0); got != 1234 || err != nil {
+		t.Fatalf("zero flag ignored configured port: %d, %v", got, err)
+	}
+	for _, flag := range []int{1, 65535, -1, 65536} {
+		got, err := c.httpPort(flag)
+		if flag < 1 || flag > 65535 {
+			if err == nil {
+				t.Errorf("invalid --port %d accepted", flag)
+			}
+		} else if err != nil || got != flag {
+			t.Errorf("--port %d: got %d, %v", flag, got, err)
+		}
+	}
+}
 
 func configFixture(t *testing.T, text string) *Config {
 	t.Helper()

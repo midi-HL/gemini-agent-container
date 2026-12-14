@@ -1,6 +1,6 @@
 # Gemini Agent Container
 
-当前版本：0.1.1（Go 单二进制，纯标准库）。
+当前版本为 0.1.2（Go 单二进制，纯标准库）。
 
 把 Gemini 网页端套进一个标准 agent 容器壳：Gemini 是大脑（经官方
 「关联应用 → 自定义 MCP 服务器」连接），这个程序是身体——工作区、
@@ -15,7 +15,7 @@ skills、记忆、待办、设置自控、定时任务、转接其他 MCP 服务
 ## 用法
 
 1. 下载对应平台包，解压到任意目录。
-2. 运行 `gemini-agent`（Windows 双击或托盘脚本，Linux `./start.sh`）。
+2. 运行 `gemini-agent`（Windows 双击或托盘脚本，Linux `sh ./start.sh`）。
    首次启动自动生成 `workspace/`（配置、密钥、skills、记忆全在里面，
    不往系统其他地方散文件；删应用目录 = 清理干净）。
 3. 把 MCP 地址填进 Gemini 关联应用：`https://<你的域名>/mcp/<secret>`
@@ -30,8 +30,11 @@ skills、记忆、待办、设置自控、定时任务、转接其他 MCP 服务
 `--dir /absolute/app/path`。开发可用 `go run . --dir "$PWD"`；不指定
 `--dir` 的 `go run` 会在 Go 临时二进制目录生成 workspace。
 
-Linux 启动脚本先创建日志目录并检查二进制，启动后检查进程存活，
-失败以非零码退出，错误在 `workspace/logs/server.log`。
+Linux 启动前请确保所选二进制文件有执行权限。启动脚本读取
+`gemini-agent.pid`，通过 `/proc` 核对存活进程的可执行文件是否属于本目录，
+忽略被其他程序占用的旧 PID。系统无法提供进程信息时只检查 PID 是否存活。
+脚本先创建日志目录，启动后检查进程存活，失败以非零码退出，
+错误在 `workspace/logs/server.log`。
 Windows 托盘启动失败会显示错误并退出，stderr 保存在
 `workspace/logs/server.stderr.log`（上次启动的日志保留为 `.1`）。
 
@@ -50,9 +53,12 @@ Windows 托盘启动失败会显示错误并退出，stderr 保存在
 - 完整权限、不逐项问；敏感凭据文件读取拦截 + 输出脱敏保留。
 - 定时任务本地自跑留痕，**不能唤醒 Gemini**（官方无此入口）；
   Gemini 下次连上读日志/todo 接上。提醒类任务让脚本自己发 Telegram。
-- 返回统一截断（config limits.max_output_chars），省上下文。
+- `limits.max_output_chars` 按 UTF-8 字节计量，默认 12000，单次工具调用
+  返回的正文或错误信息最多 512 KiB（524288 字节）。截断提示、行号、
+  分页提示和搜索摘要都计入限额。通用截断提示中的数字按实际省略的
+  字节数计算。限额小到放不下完整提示时，只保留能容纳的完整字符。
 
-## 入口、安全与运行预算（0.1.1）
+## 入口、安全与运行预算（0.1.2）
 
 - 工具参数按 `tools/list` 的 schema 校验必填、类型和枚举；缺失与显式
   空字符串不同。`arguments: null` 被拒绝，参数错误不会执行工具。
@@ -120,17 +126,33 @@ Windows 托盘启动失败会显示错误并退出，stderr 保存在
 - `every_minutes` 优先于 `schedule`。任务文件和内部接口的安全间隔上限为
   153722867 分钟，防止 duration 溢出；工具入口保持原有 1–525600 分钟限额。
   同名任务不重入；删除/更新后的旧快照不能启动，旧运行结果不会写入新任务。
+- 调度器每 20 秒检查一次。五字段任务派发前先将该任务的触发分钟
+  `last_fired_minute` 写入 `workspace/cron/jobs.json`。同一分钟内重启也不会
+  重复派发，下一次匹配仍可运行。旧文件没有该字段时按 `last_run` 所在分钟
+  去重。写入失败会记录审计错误，当前轮不派发这些任务。若写入后、启动命令前
+  进程退出，该分钟的任务可能漏跑。`cron_run_now` 不受分钟去重限制。
 - `jobs.json` 不存在表示空列表；损坏、非法任务或读取失败会阻止启动，
-  原文件保留。新增/更新/删除及结果保存都先原子落盘，再提交内存。
-  手动执行会返回 shell 错误，结果追加兼容的 `last_status`、`last_error` 字段。
+  原文件保留。新增、更新和删除先原子落盘，再提交内存。执行结束后即使
+  结果保存失败，本进程仍保留 `last_run`，间隔任务从本次完成时间重新计时。
+  保存错误写入审计日志，手动执行也会返回保存错误或 shell 错误。
+  结果包含 `last_status` 和 `last_error` 字段。
 - `config.toml` 支持 `[section]`、`key = value`，值为双引号字符串、单引号
   字面字符串、整数、浮点数或布尔值。节头和值后可跟 `#` 注释；引号内的
   `#` 保留。节名/键名限 `[A-Za-z0-9_-]+`；根节可直接写键。非法行带行号报错。
+- `config_set` 只接受 1–65535 的整数作为 `server.port`，改动在重启后生效。
+  HTTP 启动时省略 `--port` 或传 `--port 0` 会读取配置，缺省值为 8765。
+  配置中的字符串、浮点数、布尔值和越界端口都会报错。显式指定的非零
+  `--port` 优先于配置，同样必须在 1–65535 范围内。
 - 配置和任务写入复用同目录临时文件 + Sync + rename；配置先可靠保存
   `.bak`，备份失败则原配置与内存都保持原状。新配置/任务文件和配置备份
   使用 `0600`，已有宽权限备份也在替换时收紧。
 
 ## MCP 中继配置
+
+`mcp_tools` 按 `tools/list` 返回的 `nextCursor` 依次取页，按原顺序合并工具并
+统计总数。游标缺失或为空字符串时结束，所有页面共享一次调用的 120 秒
+总时限及调用方更短的截止时间。每次最多读取 100 页。游标重复、类型错误
+或超过页数上限时会报错并移除缓存连接。合并后的文本仍受单工具输出限额约束。
 
 `mcp_config` 的 `args` 推荐传字符串数组，例如
 `["--config", "/path with spaces/config.json", ""]`，保留空格和空参数。
@@ -156,4 +178,4 @@ GitHub Actions 多平台：Windows/Linux × x64/ARM64/ARMv7/x86-32。
 本地：`go build -o gemini-agent .`（纯标准库，无依赖下载）。
 测试：`go vet ./...`、`go test ./...`；Unix 可加 `go test -race ./...`。
 GitHub Release 在 tag 推送或 main 提交消息包含 `[release]` 时发布；tag 推送沿用
-`github.ref_name` 作为名称和 tag，`[release]` 提交使用 `v0.1.1`。
+`github.ref_name` 作为名称和 tag，`[release]` 提交使用 `v0.1.2`。

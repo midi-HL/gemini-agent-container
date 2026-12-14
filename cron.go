@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,15 +21,16 @@ import (
 // in workspace/cron/ logs and todo for the next connection.
 
 type cronJob struct {
-	Name         string `json:"name"`
-	Command      string `json:"command"`
-	Schedule     string `json:"schedule,omitempty"` // 5-field cron
-	EveryMinutes int    `json:"every_minutes,omitempty"`
-	LastRun      string `json:"last_run,omitempty"`
-	LastResult   string `json:"last_result,omitempty"`
-	LastStatus   string `json:"last_status,omitempty"`
-	LastError    string `json:"last_error,omitempty"`
-	generation   uint64 // process-local identity; never reused after update/remove
+	Name            string `json:"name"`
+	Command         string `json:"command"`
+	Schedule        string `json:"schedule,omitempty"` // 5-field cron
+	EveryMinutes    int    `json:"every_minutes,omitempty"`
+	LastFiredMinute *int64 `json:"last_fired_minute,omitempty"` // scheduled Unix minute, independent of completion
+	LastRun         string `json:"last_run,omitempty"`
+	LastResult      string `json:"last_result,omitempty"`
+	LastStatus      string `json:"last_status,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+	generation      uint64 // process-local identity; never reused after update/remove
 }
 
 type Cron struct {
@@ -39,8 +41,6 @@ type Cron struct {
 	stopping   bool
 	active     sync.WaitGroup
 	generation uint64
-	lastMinute int64
-	hasMinute  bool
 }
 
 func NewCron(s *Server) (*Cron, error) {
@@ -74,6 +74,13 @@ func (c *Cron) load() error {
 			return fmt.Errorf("cron jobs %s: duplicate name %q", c.path(), job.Name)
 		}
 		seen[job.Name] = true
+		// Older files only recorded completion. Use it once as a conservative
+		// estimate, never in place of a known dispatch minute.
+		if job.EveryMinutes == 0 && job.LastFiredMinute == nil && job.LastRun != "" {
+			last, _ := time.Parse(time.RFC3339, job.LastRun) // validated above
+			minute := last.Unix() / 60
+			jobs[i].LastFiredMinute = &minute
+		}
 		jobs[i].generation = uint64(i) + 1
 	}
 	c.jobs = jobs
@@ -81,7 +88,8 @@ func (c *Cron) load() error {
 	return nil
 }
 
-// The caller holds mu. Publish the candidate in memory only after this succeeds.
+// The caller holds mu. Edits and dispatch reservations require a successful
+// save before publication. A completed attempt already happened either way.
 func (c *Cron) saveLocked(jobs []cronJob) error {
 	b, err := json.MarshalIndent(jobs, "", "  ")
 	if err == nil {
@@ -269,10 +277,10 @@ func (c *Cron) execute(ctx context.Context, job cronJob) (string, error) {
 	var saveErr error
 	for i := range c.jobs {
 		if c.jobs[i].Name == job.Name && c.jobs[i].generation == job.generation {
-			jobs := append([]cronJob(nil), c.jobs...)
-			jobs[i].LastRun = stamp
-			jobs[i].LastStatus = status
-			jobs[i].LastError = lastError
+			current := &c.jobs[i]
+			current.LastRun = stamp
+			current.LastStatus = status
+			current.LastError = lastError
 			res := strings.TrimSpace(out)
 			if shellErr != nil {
 				res = "error: " + lastError + " | " + res
@@ -280,11 +288,8 @@ func (c *Cron) execute(ctx context.Context, job cronJob) (string, error) {
 			if len(res) > 200 {
 				res = res[:200]
 			}
-			jobs[i].LastResult = res
-			saveErr = c.saveLocked(jobs)
-			if saveErr == nil {
-				c.jobs = jobs
-			}
+			current.LastResult = res
+			saveErr = c.saveLocked(c.jobs)
 			break
 		}
 	}
@@ -321,8 +326,8 @@ func (c *Cron) Run(ctx context.Context) {
 	}
 }
 
-// dueJobs returns value snapshots. execute revalidates their generation before
-// reserving a run, so deleting/updating between selection and dispatch is safe.
+// Reserve matching five-field jobs in one atomic write before dispatch.
+// execute still checks each snapshot's generation and rejects overlapping runs.
 func (c *Cron) dueJobs(now time.Time) []cronJob {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -330,24 +335,40 @@ func (c *Cron) dueJobs(now time.Time) []cronJob {
 		return nil
 	}
 	minute := now.Unix() / 60
-	newMinute := !c.hasMinute || minute != c.lastMinute
-	c.lastMinute, c.hasMinute = minute, true
-	var jobs []cronJob
-	for _, job := range c.jobs {
-		due := false
+	var jobs, reserved []cronJob
+	for i, job := range c.jobs {
+		if c.running[job.Name] {
+			continue
+		}
 		if job.EveryMinutes > 0 {
-			if job.LastRun == "" {
-				due = true
-			} else if t, err := time.Parse(time.RFC3339, job.LastRun); err == nil {
-				due = now.Sub(t) >= time.Duration(job.EveryMinutes)*time.Minute
+			if job.LastRun != "" {
+				last, err := time.Parse(time.RFC3339, job.LastRun)
+				if err != nil || now.Sub(last) < time.Duration(job.EveryMinutes)*time.Minute {
+					continue
+				}
 			}
-		} else if newMinute {
+		} else {
+			if job.LastFiredMinute != nil && *job.LastFiredMinute == minute {
+				continue
+			}
 			expr, err := parseCron(job.Schedule)
-			due = err == nil && expr.matches(now)
+			if err != nil || !expr.matches(now) {
+				continue
+			}
+			if reserved == nil {
+				reserved = slices.Clone(c.jobs)
+			}
+			job.LastFiredMinute = &minute
+			reserved[i] = job
 		}
-		if due {
-			jobs = append(jobs, job)
+		jobs = append(jobs, job)
+	}
+	if reserved != nil {
+		if err := c.saveLocked(reserved); err != nil {
+			c.s.audit("cron skip scheduled minute %d error=%v", minute, err)
+			return slices.DeleteFunc(jobs, func(job cronJob) bool { return job.EveryMinutes == 0 })
 		}
+		c.jobs = reserved
 	}
 	return jobs
 }

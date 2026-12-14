@@ -30,7 +30,7 @@ import (
 	"time"
 )
 
-const version = "0.1.1"
+const version = "0.1.2"
 
 const (
 	maxBodyBytes     = 16 * 1024 * 1024
@@ -147,11 +147,9 @@ func run(stdio bool, port int, appDir string) (runErr error) {
 		s.audit("lifecycle shutdown reason=stdio_eof")
 		return nil
 	}
-	if port == 0 {
-		port = s.cfg.GetInt("server", "port", 8765)
-	}
-	if port < 1 || port > 65535 {
-		return fmt.Errorf("HTTP port must be between 1 and 65535")
+	port, err = s.cfg.httpPort(port)
+	if err != nil {
+		return err
 	}
 	host := s.cfg.GetString("server", "listen", "127.0.0.1")
 	addr := net.JoinHostPort(host, strconv.Itoa(port))

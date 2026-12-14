@@ -244,7 +244,7 @@ func TestCronOldRunCannotOverwriteReplacement(t *testing.T) {
 	}
 }
 
-func TestCronResultSaveFailureKeepsMemory(t *testing.T) {
+func TestCronResultSaveFailureCountsForInterval(t *testing.T) {
 	s := testServer(t)
 	if _, err := s.cron.Add("job", "echo completed", "", 1); err != nil {
 		t.Fatal(err)
@@ -260,8 +260,144 @@ func TestCronResultSaveFailureKeepsMemory(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "save cron jobs") || !strings.Contains(out, "completed") {
 		t.Fatalf("execution result save failure not propagated: %q, %v", out, err)
 	}
-	if cronSnapshot(t, s.cron, "job").LastRun != "" {
-		t.Fatal("failed result save changed memory")
+	job := cronSnapshot(t, s.cron, "job")
+	last, err := time.Parse(time.RFC3339, job.LastRun)
+	if err != nil || job.LastStatus != "success" {
+		t.Fatalf("lost the completed attempt: %+v", job)
+	}
+	for _, elapsed := range []time.Duration{20 * time.Second, 40 * time.Second, time.Minute - time.Nanosecond} {
+		if len(s.cron.dueJobs(last.Add(elapsed))) != 0 {
+			t.Errorf("attempt repeated after %v", elapsed)
+		}
+	}
+	if len(s.cron.dueJobs(last.Add(time.Minute))) != 1 {
+		t.Fatal("next interval was skipped")
+	}
+	audit, err := os.ReadFile(filepath.Join(s.wsDir, "logs", "audit.log"))
+	if err != nil || !strings.Contains(string(audit), "save cron jobs") {
+		t.Fatalf("missing result save error in audit: %s, %v", audit, err)
+	}
+}
+
+func TestCronMinuteReservedBeforeExecution(t *testing.T) {
+	s := testServer(t)
+	for _, name := range []string{"one", "two"} {
+		if _, err := s.cron.Add(name, "echo ran", "* * * * *", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Date(2026, 12, 12, 10, 5, 10, 0, time.UTC)
+	if got := s.cron.dueJobs(now); len(got) != 2 {
+		t.Fatalf("selected %d jobs", len(got))
+	}
+	// Simulate a crash after dispatch but before either result is saved.
+	restarted, err := NewCron(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.dueJobs(now.Add(20 * time.Second)); len(got) != 0 {
+		t.Fatalf("duplicate dispatch after restart: %+v", got)
+	}
+	if out, err := restarted.RunNow(context.Background(), "one"); err != nil || !strings.Contains(out, "ran") {
+		t.Fatalf("manual execution blocked: %q, %v", out, err)
+	}
+	restarted, err = NewCron(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.dueJobs(now.Add(40 * time.Second)); len(got) != 0 {
+		t.Fatal("manual result erased the scheduled minute")
+	}
+	if got := restarted.dueJobs(now.Add(time.Minute)); len(got) != 2 {
+		t.Fatalf("next minute selected %d jobs", len(got))
+	}
+}
+
+func TestCronLegacyLastRunMinute(t *testing.T) {
+	s := testServer(t)
+	const legacy = `[{"name":"old","command":"echo old","schedule":"* * * * *","last_run":"2026-12-12T18:05:15+08:00"}]`
+	if err := os.WriteFile(s.cron.path(), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewCron(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 12, 10, 5, 58, 0, time.UTC)
+	if len(c.dueJobs(now)) != 0 || len(c.dueJobs(now.Add(2*time.Second))) != 1 {
+		t.Fatal("legacy last_run must cover just its own minute")
+	}
+}
+
+func TestCronReservationSurvivesFailedResultSave(t *testing.T) {
+	s := testServer(t)
+	c := s.cron
+	if _, err := c.Add("job", "echo done", "* * * * *", 0); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Minute)
+	due := c.dueJobs(now)
+	if len(due) != 1 {
+		t.Fatalf("selected %d jobs", len(due))
+	}
+	path := c.path()
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.execute(context.Background(), due[0])
+	if !strings.Contains(out, "done") || err == nil || !strings.Contains(err.Error(), "save cron jobs") {
+		t.Fatalf("expected a completed run and a save failure: %q, %v", out, err)
+	}
+	if cronSnapshot(t, c, "job").LastRun == "" {
+		t.Fatal("lost the attempt in memory")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".saved", path); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewCron(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restarted.dueJobs(now.Add(20*time.Second))) != 0 || len(restarted.dueJobs(now.Add(time.Minute))) != 1 {
+		t.Fatal("failed result save changed the reserved minute")
+	}
+}
+
+func TestCronReservationFailureSkipsOnlyFiveFieldJobs(t *testing.T) {
+	s := testServer(t)
+	c := s.cron
+	if _, err := c.Add("scheduled", "echo scheduled", "* * * * *", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Add("interval", "echo interval", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	path := c.path()
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if got := c.dueJobs(now); len(got) != 1 || got[0].Name != "interval" {
+		t.Fatalf("wrong jobs on reservation failure: %+v", got)
+	}
+	audit, err := os.ReadFile(filepath.Join(s.wsDir, "logs", "audit.log"))
+	if err != nil || !strings.Contains(string(audit), "save cron jobs") {
+		t.Fatalf("missing reservation error in audit: %s, %v", audit, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.dueJobs(now.Add(time.Minute)); len(got) != 2 {
+		t.Fatalf("missing jobs after recovery: %+v", got)
 	}
 }
 

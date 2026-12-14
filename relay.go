@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,9 +24,10 @@ import (
 )
 
 const (
-	relayTimeout  = 120 * time.Second
-	relayMaxFrame = 16 * 1024 * 1024
-	relayProtocol = "2025-03-26"
+	relayTimeout      = 120 * time.Second
+	relayMaxFrame     = 16 * 1024 * 1024
+	relayMaxToolPages = 100
+	relayProtocol     = "2025-03-26"
 )
 
 var (
@@ -396,32 +398,73 @@ func (r *Relay) ToolsContext(ctx context.Context, server string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	res, err := cl.callContext(ctx, "tools/list", map[string]any{})
-	if err != nil {
-		if relayFatal(err) {
-			r.evict(server, cl)
-		}
-		return "", err
-	}
-	var parsed struct {
-		Tools *[]struct {
-			Name        string `json:"name"`
-			Description string `json:"description"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal(res, &parsed); err != nil || parsed.Tools == nil {
+	invalid := func(reason string) (string, error) {
 		r.evict(server, cl)
-		return "", errors.New("invalid MCP tools/list result: expected a tools array")
+		return "", errors.New("invalid MCP tools/list result: " + reason)
 	}
-	var lines []string
-	for _, tool := range *parsed.Tools {
-		desc := tool.Description
-		if len(desc) > 160 {
-			desc = validUTF8Prefix(desc, 160) + "..."
+	params := map[string]string{}
+	// Retain only the output prefix and fixed-size fingerprints of opaque
+	// cursors, even if each page is close to the frame limit.
+	seen := make(map[[sha256.Size]byte]bool)
+	budget := r.s.outputByteLimit()
+	var lines strings.Builder
+	var totalBytes int64
+	count := 0
+	for page := 1; page <= relayMaxToolPages; page++ {
+		res, err := cl.callContext(ctx, "tools/list", params)
+		if err != nil {
+			if relayFatal(err) {
+				r.evict(server, cl)
+			}
+			return "", err
 		}
-		lines = append(lines, "- "+tool.Name+": "+desc)
+		var parsed struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"tools"`
+			NextCursor json.RawMessage `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(res, &parsed); err != nil || parsed.Tools == nil {
+			return invalid("expected a tools array")
+		}
+		var cursor string
+		// An absent cursor ends pagination. Explicit null is not a string.
+		if raw := parsed.NextCursor; raw != nil && (raw[0] != '"' || json.Unmarshal(raw, &cursor) != nil) {
+			return invalid("expected a string nextCursor")
+		}
+		key := sha256.Sum256([]byte(cursor))
+		if seen[key] {
+			return invalid("repeated nextCursor")
+		}
+		var pageText strings.Builder
+		for _, tool := range parsed.Tools {
+			if count > 0 {
+				pageText.WriteByte('\n')
+			}
+			desc := tool.Description
+			if len(desc) > 160 {
+				desc = validUTF8Prefix(desc, 160) + "..."
+			}
+			fmt.Fprintf(&pageText, "- %s: %s", tool.Name, desc)
+			count++
+		}
+		text := r.s.redact(pageText.String())
+		if totalBytes == int64(lines.Len()) {
+			appendBounded(&lines, text, budget)
+		}
+		totalBytes += int64(len(text))
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if cursor == "" {
+			header := r.s.redact(fmt.Sprintf("%s tools (%d):\n", server, count))
+			return truncateOutput(header+lines.String(), budget, totalBytes-int64(lines.Len())), nil
+		}
+		seen[key] = true
+		params["cursor"] = cursor
 	}
-	return fmt.Sprintf("%s tools (%d):\n%s", server, len(*parsed.Tools), strings.Join(lines, "\n")), nil
+	return invalid("page limit exceeded")
 }
 
 func (r *Relay) Call(server, tool string, args map[string]any) (string, error) {

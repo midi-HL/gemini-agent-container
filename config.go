@@ -168,6 +168,26 @@ func (c *Config) GetInt(section, key string, def int) int {
 	return def
 }
 
+// Only a missing port uses the default. Check the TOML type and range before
+// narrowing to int, including on 32-bit builds.
+func (c *Config) httpPort(override int) (int, error) {
+	if override != 0 {
+		if override < 1 || override > 65535 {
+			return 0, fmt.Errorf("HTTP port must be between 1 and 65535")
+		}
+		return override, nil
+	}
+	value, present := c.Get("server", "port")
+	if !present {
+		return 8765, nil
+	}
+	port, ok := value.(int64)
+	if !ok || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("server.port must be an integer between 1 and 65535")
+	}
+	return int(port), nil
+}
+
 func (c *Config) GetBool(section, key string, def bool) bool {
 	if v, ok := c.Get(section, key); ok {
 		if b, ok := v.(bool); ok {
