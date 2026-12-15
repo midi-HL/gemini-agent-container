@@ -14,17 +14,63 @@ skills、记忆、待办、设置自控、定时任务、转接其他 MCP 服务
 
 ## 用法
 
-1. 下载对应平台包，解压到任意目录。
-2. 运行 `gemini-agent`（Windows 双击或托盘脚本，Linux `sh ./start.sh`）。
-   首次启动自动生成 `workspace/`（配置、密钥、skills、记忆全在里面，
-   不往系统其他地方散文件；删应用目录 = 清理干净）。
-3. 把 MCP 地址填进 Gemini 关联应用：`https://<你的域名>/mcp/<secret>`
-   secret 在 `workspace/secret.key`。对外暴露建议走 Tailscale Funnel。
-   **拿到地址 = 拿到这台机器完整远程执行权，绝不外传。**
-4. Gemini 连上后先 `workspace_list` / `workspace_open`，按需
-   `skill_list`→`skill_read`、`mcp_list`→`mcp_tools`→`mcp_call`。
+### 下载与校验
 
-本地测试：`gemini-agent --stdio` 或 `python3 test_client.py`。
+从 [v0.1.2 Release](https://github.com/midi-HL/gemini-agent-container/releases/tag/v0.1.2)
+选择一个适合目标系统和架构的可执行文件，无需解压。将它和 `SHA256SUMS.txt`
+下载到空目录。使用启动脚本时，另行下载同版本脚本。
+
+| 系统 | 可执行文件 | 启动脚本 |
+| --- | --- | --- |
+| Linux | `gemini-agent-linux-x64`、`gemini-agent-linux-arm64`、`gemini-agent-linux-armv7`、`gemini-agent-linux-x86` | `start.sh` |
+| Windows | `gemini-agent-windows-x64.exe`、`gemini-agent-windows-arm64.exe`、`gemini-agent-windows-x86.exe` | `tray.ps1` |
+
+`SHA256SUMS.txt` 只覆盖七个程序。先按下载时的原文件名校验，再改名。
+脚本可单独对照 GitHub Release 上相应附件的 SHA-256。若有任何不符，停止安装。
+
+- Linux 使用 GNU coreutils 时，在下载目录运行
+  `sha256sum --check --ignore-missing SHA256SUMS.txt`，确认所选程序显示 `OK`。
+- Windows 在下载目录运行 PowerShell 命令
+  `Get-FileHash -Algorithm SHA256 .\gemini-agent-windows-x64.exe`，
+  将文件名换成实际下载的版本，核对清单中同名行的完整摘要。
+
+### 安装与升级
+
+首次安装时，新建一个专用目录，按下表放入校验过的程序和可选脚本。
+首次启动会在应用目录下生成 `workspace/`，存放配置、密钥、技能和记忆。
+
+| 系统 | 安装后的程序名 | 启动方式 |
+| --- | --- | --- |
+| Linux | `gemini-agent` | 在安装目录执行 `chmod 700 gemini-agent start.sh`，再运行 `./start.sh`。不用脚本时只给程序执行权限，运行 `./gemini-agent` |
+| Windows | `gemini-agent.exe` | 直接运行程序，或用同目录的 `tray.ps1` 管理托盘，只选一种方式 |
+
+升级前先在其他目录校验新文件。停止原启动任务和旧进程，确认端口已释放，
+备份原程序和脚本，再替换安装目录中的同名文件，保留整个 `workspace/`。
+两份脚本都优先选择表中的固定文件名。仅在旧程序旁放一个带架构名的新文件，
+仍可能启动旧版。Linux 还需重新确认新文件的执行权限。
+
+在手机的 Linux 容器中，可从已有的日常启动流程调用安装目录下的
+`start.sh`（使用绝对路径）。该脚本只负责启动程序与检查 PID。
+Android 开机后还需要宿主环境先拉起 Linux 容器并执行该流程。
+
+### 验收与连接
+
+1. 按原方式启动，查询默认的 `http://127.0.0.1:8765/healthz`。
+   确认 `ok` 为 `true`、`version` 为 `0.1.2`、`audit_degraded` 为 `false`。
+   若改过监听地址或端口，请使用实际配置。健康检查不需要密钥。
+2. 将 MCP 地址填入 Gemini 关联应用。根路径转发时使用
+   `https://<域名>/mcp/<secret>`。若 Tailscale Funnel 将 `/agent` 挂载到
+   本地服务根路径，使用 `https://<域名>/agent/mcp/<secret>`。
+   非标准 HTTPS 端口需在域名后附上端口号。密钥保存在 `workspace/secret.key`。
+   **持有完整地址即可使用本机权限，请勿公开或写入日志。**
+3. 连接后用 `tools/list` 确认工具列表，再调用 `workspace_list`
+   核对实际工作区。需要切换时再调用 `workspace_open`。
+
+本地 MCP 客户端也可从安装目录启动 stdio 模式。Linux 使用
+`./gemini-agent --stdio`，Windows 使用 `.\gemini-agent.exe --stdio`。
+HTTP 和 stdio 实例都会启动定时任务，请避免让多个实例同时使用同一个应用目录。
+源码中的 `test_client.py` 仅用于隔离测试环境，它会清空 `/tmp/app-test`
+并复制 `/tmp/gemini-agent` 进行测试。
 
 默认应用目录始终是二进制所在目录；需要其他位置时显式指定
 `--dir /absolute/app/path`。开发可用 `go run . --dir "$PWD"`；不指定
@@ -174,7 +220,7 @@ HTTP 中继携带初始化所得 session，收到带 session 的 404 时重新�
 
 ## 构建
 
-GitHub Actions 多平台：Windows/Linux × x64/ARM64/ARMv7/x86-32。
+GitHub Actions 构建上表中的七个平台，ARMv7 仅提供 Linux 版本。
 本地：`go build -o gemini-agent .`（纯标准库，无依赖下载）。
 测试：`go vet ./...`、`go test ./...`；Unix 可加 `go test -race ./...`。
 GitHub Release 在 tag 推送或 main 提交消息包含 `[release]` 时发布；tag 推送沿用
